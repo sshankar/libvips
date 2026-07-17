@@ -160,23 +160,44 @@ vips_convf_start(VipsImage *out, void *a, void *b)
 	return (void *) seq;
 }
 
+/* Convolve a block of output elements at once, with the tap loop outermost
+ * and the element loop innermost (see VIPS_CONV_BLOCK). Each element sums
+ * its taps in the same order as a simple element loop, so the result is
+ * identical.
+ */
+#define CONV_FLOAT_KERNEL(ITYPE, OTYPE, WIDTH) \
+	{ \
+		double sum[VIPS_CONV_BLOCK]; \
+		int i, k; \
+		\
+		for (k = 0; k < WIDTH; k++) \
+			sum[k] = offset; \
+		for (i = 0; i < nnz; i++) { \
+			const double ti = t[i]; \
+			ITYPE *restrict pi = p + x + offsets[i]; \
+			\
+			for (k = 0; k < WIDTH; k++) \
+				sum[k] += ti * pi[k]; \
+		} \
+		for (k = 0; k < WIDTH; k++) \
+			q[x + k] = sum[k]; \
+	}
+
 #define CONV_FLOAT(ITYPE, OTYPE) \
 	{ \
 		ITYPE *restrict p = (ITYPE *) VIPS_REGION_ADDR(ir, le, y); \
 		OTYPE *restrict q = (OTYPE *) VIPS_REGION_ADDR(out_region, le, y); \
 		int *restrict offsets = seq->offsets; \
-\
-		for (x = 0; x < sz; x++) { \
-			double sum; \
-			int i; \
-\
-			sum = offset; \
-			for (i = 0; i < nnz; i++) \
-				sum += t[i] * p[offsets[i]]; \
-\
-			q[x] = sum; \
-			p += 1; \
-		} \
+		int x; \
+		\
+		/* Do as many complete blocks as we can. \
+		 */ \
+		for (x = 0; x + VIPS_CONV_BLOCK <= sz; x += VIPS_CONV_BLOCK) \
+			CONV_FLOAT_KERNEL(ITYPE, OTYPE, VIPS_CONV_BLOCK); \
+		\
+		/* Do the tail (fewer than a full block). \
+		 */ \
+		CONV_FLOAT_KERNEL(ITYPE, OTYPE, sz - x); \
 	}
 
 /* Convolve!

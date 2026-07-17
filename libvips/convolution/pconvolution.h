@@ -71,6 +71,15 @@ typedef struct _VipsConvolutionClass {
 
 GType vips_convolution_get_type(void);
 
+/* Convolve this many output elements at once, with the tap loop outermost
+ * and the element loop innermost: consecutive output elements are contiguous
+ * within the input line, so the inner multiply-add vectorises, and the
+ * per-element accumulators form independent dependency chains for better
+ * instruction-level parallelism (ILP). A multiple of common SIMD widths,
+ * tuned.
+ */
+#define VIPS_CONV_BLOCK 32
+
 void vips_convi_uchar_hwy(VipsRegion *out_region, VipsRegion *ir, VipsRect *r,
 	int ne, int nnz, int offset, const int *restrict offsets,
 	const short *restrict mant, int exp);

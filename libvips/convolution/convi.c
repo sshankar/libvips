@@ -694,49 +694,82 @@ vips_convi_gen_vector(VipsRegion *out_region,
 #endif /*HAVE_HWY*/
 
 /* INT inner loops.
+ *
+ * Convolve a block of output elements at once, with the tap loop outermost
+ * and the element loop innermost (see VIPS_CONV_BLOCK). Each element sums
+ * its taps in the same order as a simple element loop, so the result is
+ * identical.
  */
+#define CONV_INT_KERNEL(TYPE, CLIP, WIDTH) \
+	{ \
+		int64_t sum[VIPS_CONV_BLOCK]; \
+		int i, k; \
+		\
+		for (k = 0; k < WIDTH; k++) \
+			sum[k] = 0; \
+		for (i = 0; i < nnz; i++) { \
+			const int64_t ti = t[i]; \
+			TYPE *restrict pi = p + x + offsets[i]; \
+			\
+			for (k = 0; k < WIDTH; k++) \
+				sum[k] += ti * pi[k]; \
+		} \
+		for (k = 0; k < WIDTH; k++) \
+			q[x + k] = CLIP(((sum[k] + rounding) / scale) + offset); \
+	}
+
 #define CONV_INT(TYPE, CLIP) \
 	{ \
 		TYPE *restrict p = (TYPE *) VIPS_REGION_ADDR(ir, le, y); \
 		TYPE *restrict q = (TYPE *) VIPS_REGION_ADDR(out_region, le, y); \
 		int *restrict offsets = seq->offsets; \
-\
-		for (x = 0; x < sz; x++) { \
-			int64_t sum; \
-			int i; \
-\
-			sum = 0; \
-			for (i = 0; i < nnz; i++) \
-				sum += (int64_t) t[i] * p[offsets[i]]; \
-\
-			sum = CLIP(((sum + rounding) / scale) + offset); \
-\
-			q[x] = sum; \
-			p += 1; \
-		} \
+		int x; \
+		\
+		/* Do as many complete blocks as we can. \
+		 */ \
+		for (x = 0; x + VIPS_CONV_BLOCK <= sz; x += VIPS_CONV_BLOCK) \
+			CONV_INT_KERNEL(TYPE, CLIP, VIPS_CONV_BLOCK); \
+		\
+		/* Do the tail (fewer than a full block). \
+		 */ \
+		CONV_INT_KERNEL(TYPE, CLIP, sz - x); \
 	}
 
 /* FLOAT inner loops.
  */
+#define CONV_FLOAT_KERNEL(TYPE, WIDTH) \
+	{ \
+		double sum[VIPS_CONV_BLOCK]; \
+		int i, k; \
+		\
+		for (k = 0; k < WIDTH; k++) \
+			sum[k] = 0.0; \
+		for (i = 0; i < nnz; i++) { \
+			const double ti = t[i]; \
+			TYPE *restrict pi = p + x + offsets[i]; \
+			\
+			for (k = 0; k < WIDTH; k++) \
+				sum[k] += ti * pi[k]; \
+		} \
+		for (k = 0; k < WIDTH; k++) \
+			q[x + k] = (sum[k] / scale) + offset; \
+	}
+
 #define CONV_FLOAT(TYPE) \
 	{ \
 		TYPE *restrict p = (TYPE *) VIPS_REGION_ADDR(ir, le, y); \
 		TYPE *restrict q = (TYPE *) VIPS_REGION_ADDR(out_region, le, y); \
 		int *restrict offsets = seq->offsets; \
-\
-		for (x = 0; x < sz; x++) { \
-			double sum; \
-			int i; \
-\
-			sum = 0; \
-			for (i = 0; i < nnz; i++) \
-				sum += (double) t[i] * p[offsets[i]]; \
-\
-			sum = (sum / scale) + offset; \
-\
-			q[x] = sum; \
-			p += 1; \
-		} \
+		int x; \
+		\
+		/* Do as many complete blocks as we can. \
+		 */ \
+		for (x = 0; x + VIPS_CONV_BLOCK <= sz; x += VIPS_CONV_BLOCK) \
+			CONV_FLOAT_KERNEL(TYPE, VIPS_CONV_BLOCK); \
+		\
+		/* Do the tail (fewer than a full block). \
+		 */ \
+		CONV_FLOAT_KERNEL(TYPE, sz - x); \
 	}
 
 /* Various integer range clips.
