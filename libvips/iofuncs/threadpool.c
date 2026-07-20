@@ -232,19 +232,23 @@ typedef struct _VipsWorker {
 
 } VipsWorker;
 
+/* Force a threadpool field into its own 128-byte slot: two fields in
+ * VIPS_THREADPOOL_LINE slots can never share a cache line, whatever the
+ * alignment of the struct itself.
+ */
+#define VIPS_THREADPOOL_LINE 128
+
 /* What we track for a group of threads working together.
  */
 typedef struct _VipsThreadpool {
 	VipsImage *im; /* Image we are calculating */
 
 	/* Start a thread, do a unit of work (runs in parallel) and allocate
-	 * a unit of work (serial). Plus the mutex we use to serialize work
-	 * allocation.
+	 * a unit of work (serial).
 	 */
 	VipsThreadStartFn start;
 	VipsThreadpoolAllocateFn allocate;
 	VipsThreadpoolWorkFn work;
-	GMutex allocate_lock;
 	void *a; /* User argument to start / allocate / etc. */
 
 	int max_workers; /* Max number of workers in pool */
@@ -254,20 +258,6 @@ typedef struct _VipsThreadpool {
 	 */
 	VipsSemaphore n_workers;
 
-	/* Workers up this for every loop to make the main thread tick.
-	 */
-	VipsSemaphore tick;
-
-	/* The number of workers queueing up on allocate_lock. Use this to
-	 * grow and shrink the threadpool.
-	 */
-	int n_waiting; // (atomic)
-
-	/* Increment this and the next worker will decrement and exit if needed
-	 * (used to downsize the threadpool).
-	 */
-	int exit; // (atomic)
-
 	/* Set this to abort evaluation early with an error.
 	 */
 	gboolean error;
@@ -275,6 +265,42 @@ typedef struct _VipsThreadpool {
 	/* Ask threads to exit, either set by allocate, or on free.
 	 */
 	gboolean stop;
+
+	/* Hot fields, each padded to its own cache line: they are written by
+	 * every worker on every work unit, so if two of them shared a line,
+	 * every write would invalidate the line for all other workers (false
+	 * sharing).
+	 */
+
+	/* The mutex we use to serialize work allocation.
+	 */
+	union {
+		GMutex lock;
+		char pad[VIPS_THREADPOOL_LINE];
+	} allocate_lock;
+
+	/* Workers up this for every loop to make the main thread tick.
+	 */
+	union {
+		VipsSemaphore sem;
+		char pad[VIPS_THREADPOOL_LINE];
+	} tick;
+
+	/* The number of workers queueing up on allocate_lock. Use this to
+	 * grow and shrink the threadpool.
+	 */
+	union {
+		int v; // (atomic)
+		char pad[VIPS_THREADPOOL_LINE];
+	} n_waiting;
+
+	/* Increment this and the next worker will decrement and exit if needed
+	 * (used to downsize the threadpool).
+	 */
+	union {
+		int v; // (atomic)
+		char pad[VIPS_THREADPOOL_LINE];
+	} exit;
 } VipsThreadpool;
 
 static int
@@ -304,47 +330,47 @@ vips_worker_work_unit(VipsWorker *worker)
 
 	VIPS_GATE_START("vips_worker_work_unit: wait");
 
-	vips__worker_lock(&pool->allocate_lock);
+	vips__worker_lock(&pool->allocate_lock.lock);
 
 	VIPS_GATE_STOP("vips_worker_work_unit: wait");
 
 	/* Has another worker signaled stop while we've been waiting?
 	 */
 	if (pool->stop) {
-		g_mutex_unlock(&pool->allocate_lock);
+		g_mutex_unlock(&pool->allocate_lock.lock);
 		return -1;
 	}
 
 	/* Has a thread been asked to exit? Volunteer if yes.
 	 */
-	if (g_atomic_int_add(&pool->exit, -1) > 0) {
+	if (g_atomic_int_add(&pool->exit.v, -1) > 0) {
 		/* A thread had been asked to exit, and we've grabbed the
 		 * flag.
 		 */
-		g_mutex_unlock(&pool->allocate_lock);
+		g_mutex_unlock(&pool->allocate_lock.lock);
 		return -1;
 	}
 	else {
 		/* No one had been asked to exit and we've mistakenly taken
 		 * the exit count below zero. Put it back up again.
 		 */
-		g_atomic_int_inc(&pool->exit);
+		g_atomic_int_inc(&pool->exit.v);
 	}
 
 	if (vips_worker_allocate(worker)) {
 		pool->error = TRUE;
-		g_mutex_unlock(&pool->allocate_lock);
+		g_mutex_unlock(&pool->allocate_lock.lock);
 		return -1;
 	}
 
 	/* Have we just signalled stop?
 	 */
 	if (pool->stop) {
-		g_mutex_unlock(&pool->allocate_lock);
+		g_mutex_unlock(&pool->allocate_lock.lock);
 		return -1;
 	}
 
-	g_mutex_unlock(&pool->allocate_lock);
+	g_mutex_unlock(&pool->allocate_lock.lock);
 
 	if (worker->state->stall &&
 		vips__stall) {
@@ -387,7 +413,7 @@ vips_thread_main_loop(void *a, void *b)
 		VIPS_GATE_START("vips_worker_work_unit: u");
 		result = vips_worker_work_unit(worker);
 		VIPS_GATE_STOP("vips_worker_work_unit: u");
-		vips_semaphore_up(&pool->tick);
+		vips_semaphore_up(&pool->tick.sem);
 	} while (!result);
 
 	VIPS_GATE_STOP("vips_thread_main_loop: thread");
@@ -395,11 +421,11 @@ vips_thread_main_loop(void *a, void *b)
 	/* unreffing the worker state will trigger stop in the threadstate, so
 	 * we need to single-thread.
 	 */
-	g_mutex_lock(&pool->allocate_lock);
+	g_mutex_lock(&pool->allocate_lock.lock);
 
 	VIPS_FREEF(g_object_unref, worker->state);
 
-	g_mutex_unlock(&pool->allocate_lock);
+	g_mutex_unlock(&pool->allocate_lock.lock);
 
 	VIPS_FREE(worker);
 	g_private_set(&worker_key, NULL);
@@ -444,10 +470,10 @@ vips__worker_lock(GMutex *mutex)
 	VipsWorker *worker = (VipsWorker *) g_private_get(&worker_key);
 
 	if (worker)
-		g_atomic_int_inc(&worker->pool->n_waiting);
+		g_atomic_int_inc(&worker->pool->n_waiting.v);
 	g_mutex_lock(mutex);
 	if (worker)
-		g_atomic_int_dec_and_test(&worker->pool->n_waiting);
+		g_atomic_int_dec_and_test(&worker->pool->n_waiting.v);
 }
 
 void
@@ -456,10 +482,10 @@ vips__worker_cond_wait(GCond *cond, GMutex *mutex)
 	VipsWorker *worker = (VipsWorker *) g_private_get(&worker_key);
 
 	if (worker)
-		g_atomic_int_inc(&worker->pool->n_waiting);
+		g_atomic_int_inc(&worker->pool->n_waiting.v);
 	g_cond_wait(cond, mutex);
 	if (worker)
-		g_atomic_int_dec_and_test(&worker->pool->n_waiting);
+		g_atomic_int_dec_and_test(&worker->pool->n_waiting.v);
 }
 
 static void
@@ -476,9 +502,9 @@ vips_threadpool_free(VipsThreadpool *pool)
 {
 	vips_threadpool_wait(pool);
 
-	g_mutex_clear(&pool->allocate_lock);
+	g_mutex_clear(&pool->allocate_lock.lock);
 	vips_semaphore_destroy(&pool->n_workers);
-	vips_semaphore_destroy(&pool->tick);
+	vips_semaphore_destroy(&pool->tick.sem);
 	VIPS_FREE(pool);
 }
 
@@ -498,13 +524,13 @@ vips_threadpool_new(VipsImage *im)
 	pool->im = im;
 	pool->allocate = NULL;
 	pool->work = NULL;
-	g_mutex_init(&pool->allocate_lock);
+	g_mutex_init(&pool->allocate_lock.lock);
 	pool->max_workers = vips_concurrency_get();
 	vips_semaphore_init(&pool->n_workers, 0, "n_workers");
-	vips_semaphore_init(&pool->tick, 0, "tick");
+	vips_semaphore_init(&pool->tick.sem, 0, "tick");
 	pool->error = FALSE;
 	pool->stop = FALSE;
-	pool->exit = 0;
+	pool->exit.v = 0;
 
 	/* If this is a tiny image, we won't need all max_workers threads.
 	 * Guess how
@@ -654,7 +680,7 @@ vips_threadpool_run(VipsImage *im,
 	for (;;) {
 		/* Wait for a tick from a worker.
 		 */
-		vips_semaphore_down(&pool->tick);
+		vips_semaphore_down(&pool->tick.sem);
 
 		VIPS_DEBUG_MSG("vips_threadpool_run: tick\n");
 
@@ -668,15 +694,15 @@ vips_threadpool_run(VipsImage *im,
 			pool->error)
 			break;
 
-		n_waiting = g_atomic_int_get(&pool->n_waiting);
+		n_waiting = g_atomic_int_get(&pool->n_waiting.v);
 		VIPS_DEBUG_MSG("n_waiting = %d\n", n_waiting);
 		VIPS_DEBUG_MSG("n_working = %d\n", n_working);
-		VIPS_DEBUG_MSG("exit = %d\n", pool->exit);
+		VIPS_DEBUG_MSG("exit = %d\n", pool->exit.v);
 
 		if (n_waiting > 3 &&
 			n_working > 1) {
 			VIPS_DEBUG_MSG("shrinking thread pool\n");
-			g_atomic_int_inc(&pool->exit);
+			g_atomic_int_inc(&pool->exit.v);
 			n_working -= 1;
 		}
 		else if (n_waiting < 2 &&
