@@ -83,10 +83,12 @@ vips_semaphore_upn(VipsSemaphore *s, int n)
 
 	/* If we are only incrementing by one, we only need to wake a single
 	 * thread. If we are incrementing by a lot, we must wake all threads.
+	 * A decrement can never unblock a downn() waiter, so it needs no
+	 * wakeup at all.
 	 */
 	if (n == 1)
 		g_cond_signal(&s->cond);
-	else
+	else if (n > 1)
 		g_cond_broadcast(&s->cond);
 	g_mutex_unlock(&s->mutex);
 
