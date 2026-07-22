@@ -86,11 +86,42 @@ typedef VipsCreateClass VipsGaussnoiseClass;
 
 G_DEFINE_TYPE(VipsGaussnoise, vips_gaussnoise, VIPS_TYPE_CREATE);
 
-static int
-vips_gaussnoise_gen(VipsRegion *out_region,
-	void *seq, void *a, void *b, gboolean *stop)
+/* The FNV-1a rounds from vips__random_add() (see iofuncs/util.c),
+ * inlined here so that the independent per-pixel hash chains can
+ * interleave: an extern call per round would serialise them (and spill
+ * the live doubles across every call). Must compute the identical
+ * sequence -- the generated pixels are part of the output.
+ */
+static inline guint32
+vips_gaussnoise_random_add(guint32 hash, int value)
 {
-	VipsGaussnoise *gaussnoise = (VipsGaussnoise *) a;
+#define VIPS_GAUSSNOISE_FNV_ADD(HASH, VALUE8) \
+	(((HASH) ^ (VALUE8)) * 16777619u)
+
+	hash = VIPS_GAUSSNOISE_FNV_ADD(hash, value & 0xff);
+	hash = VIPS_GAUSSNOISE_FNV_ADD(hash, (value >> 8) & 0xff);
+	hash = VIPS_GAUSSNOISE_FNV_ADD(hash, (value >> 16) & 0xff);
+	hash = VIPS_GAUSSNOISE_FNV_ADD(hash, (value >> 24) & 0xff);
+
+	return hash;
+}
+
+/* vips__random(), via the inline add above.
+ */
+static inline guint32
+vips_gaussnoise_random(guint32 seed)
+{
+	return vips_gaussnoise_random_add(2166136261u, (int) seed);
+}
+
+/* The generator body. Compiled once per dispatch variant below: each
+ * wrapper forces this inline at its own ISA level (a baseline function
+ * may always be inlined into a higher-target caller).
+ */
+static inline __attribute__((always_inline)) void
+vips_gaussnoise_gen_body(VipsGaussnoise *gaussnoise,
+	VipsRegion *out_region)
+{
 	int sz = VIPS_REGION_N_ELEMENTS(out_region);
 
 	int y;
@@ -101,7 +132,63 @@ vips_gaussnoise_gen(VipsRegion *out_region,
 
 		int x;
 
-		for (x = 0; x < sz; x++) {
+		/* Each pixel is seeded from its coordinates only, so pixels
+		 * are independent: do four at a time with the four hash
+		 * chains explicitly interleaved, so their latencies (and
+		 * the divisions) overlap. The same operations in the same
+		 * order as a plain per-pixel loop, so the output is
+		 * unchanged.
+		 */
+		for (x = 0; x + 3 < sz; x += 4) {
+			guint32 s0, s1, s2, s3;
+			double m0, m1, m2, m3;
+			int left = out_region->valid.left;
+			int top = out_region->valid.top + y;
+
+			int i;
+
+			s0 = gaussnoise->seed;
+			s0 = vips_gaussnoise_random_add(s0, left + x);
+			s0 = vips_gaussnoise_random_add(s0, top);
+
+			s1 = gaussnoise->seed;
+			s1 = vips_gaussnoise_random_add(s1, left + x + 1);
+			s1 = vips_gaussnoise_random_add(s1, top);
+
+			s2 = gaussnoise->seed;
+			s2 = vips_gaussnoise_random_add(s2, left + x + 2);
+			s2 = vips_gaussnoise_random_add(s2, top);
+
+			s3 = gaussnoise->seed;
+			s3 = vips_gaussnoise_random_add(s3, left + x + 3);
+			s3 = vips_gaussnoise_random_add(s3, top);
+
+			m0 = 0.0;
+			m1 = 0.0;
+			m2 = 0.0;
+			m3 = 0.0;
+			for (i = 0; i < 12; i++) {
+				s0 = vips_gaussnoise_random(s0);
+				m0 += (double) s0 / UINT_MAX;
+				s1 = vips_gaussnoise_random(s1);
+				m1 += (double) s1 / UINT_MAX;
+				s2 = vips_gaussnoise_random(s2);
+				m2 += (double) s2 / UINT_MAX;
+				s3 = vips_gaussnoise_random(s3);
+				m3 += (double) s3 / UINT_MAX;
+			}
+
+			q[x] = (m0 - 6.0) * gaussnoise->sigma +
+				gaussnoise->mean;
+			q[x + 1] = (m1 - 6.0) * gaussnoise->sigma +
+				gaussnoise->mean;
+			q[x + 2] = (m2 - 6.0) * gaussnoise->sigma +
+				gaussnoise->mean;
+			q[x + 3] = (m3 - 6.0) * gaussnoise->sigma +
+				gaussnoise->mean;
+		}
+
+		for (; x < sz; x++) {
 			guint32 seed;
 			double sum;
 			int i;
@@ -120,18 +207,47 @@ vips_gaussnoise_gen(VipsRegion *out_region,
 				gaussnoise->mean;
 		}
 	}
+}
+
+static int
+vips_gaussnoise_gen(VipsRegion *out_region,
+	void *seq, void *a, void *b, gboolean *stop)
+{
+	vips_gaussnoise_gen_body((VipsGaussnoise *) a, out_region);
 
 	return 0;
 }
+
+#if defined(__x86_64__) && defined(__GNUC__)
+/* AVX2 variant: GCC vectorises the interleaved hash chains with
+ * vpmulld, roughly halving the cost. Picked in build() on CPUs with
+ * AVX2; output is identical to the baseline variant.
+ */
+__attribute__((target("avx2")))
+static int
+vips_gaussnoise_gen_avx2(VipsRegion *out_region,
+	void *seq, void *a, void *b, gboolean *stop)
+{
+	vips_gaussnoise_gen_body((VipsGaussnoise *) a, out_region);
+
+	return 0;
+}
+#endif
 
 static int
 vips_gaussnoise_build(VipsObject *object)
 {
 	VipsCreate *create = VIPS_CREATE(object);
 	VipsGaussnoise *gaussnoise = (VipsGaussnoise *) object;
+	VipsGenerateFn generate = vips_gaussnoise_gen;
 
 	if (VIPS_OBJECT_CLASS(vips_gaussnoise_parent_class)->build(object))
 		return -1;
+
+#if defined(__x86_64__) && defined(__GNUC__)
+	if (__builtin_cpu_supports("avx2"))
+		generate = vips_gaussnoise_gen_avx2;
+#endif
 
 	vips_image_init_fields(create->out,
 		gaussnoise->width, gaussnoise->height, 1,
@@ -140,7 +256,7 @@ vips_gaussnoise_build(VipsObject *object)
 
 	if (vips_image_pipelinev(create->out, VIPS_DEMAND_STYLE_ANY, NULL) ||
 		vips_image_generate(create->out,
-			NULL, vips_gaussnoise_gen, NULL, gaussnoise, NULL))
+			NULL, generate, NULL, gaussnoise, NULL))
 		return -1;
 
 	return 0;
