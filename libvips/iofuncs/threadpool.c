@@ -621,6 +621,18 @@ vips_threadpool_new(VipsImage *im)
  *
  * Returns: 0 on success, or -1 on error.
  */
+
+/* Never shrink the pool more often than this (microseconds).
+ *
+ * Shrinking is expensive: the exiting worker unrefs its thread state while
+ * holding allocate_lock, and regrowing later pays a spawn plus a start
+ * under the lock. At high thread counts n_waiting sits above the shrink
+ * threshold almost all the time, so deciding on every tick collapses the
+ * pool to a handful of workers and then churns exits/respawns. Rate-limit
+ * shrink decisions; growing stays eager so the pool ramps up quickly.
+ */
+#define VIPS_THREADPOOL_MIN_SHRINK_INTERVAL (100 * 1000)
+
 int
 vips_threadpool_run(VipsImage *im,
 	VipsThreadStartFn start,
@@ -633,6 +645,7 @@ vips_threadpool_run(VipsImage *im,
 	int result;
 	int n_waiting;
 	int n_working;
+	gint64 last_shrink;
 
 	if (!(pool = vips_threadpool_new(im)))
 		return -1;
@@ -650,6 +663,8 @@ vips_threadpool_run(VipsImage *im,
 			vips_threadpool_free(pool);
 			return -1;
 		}
+
+	last_shrink = g_get_monotonic_time();
 
 	for (;;) {
 		/* Wait for a tick from a worker.
@@ -675,9 +690,15 @@ vips_threadpool_run(VipsImage *im,
 
 		if (n_waiting > 3 &&
 			n_working > 1) {
-			VIPS_DEBUG_MSG("shrinking thread pool\n");
-			g_atomic_int_inc(&pool->exit);
-			n_working -= 1;
+			gint64 now = g_get_monotonic_time();
+
+			if (now - last_shrink >=
+				VIPS_THREADPOOL_MIN_SHRINK_INTERVAL) {
+				VIPS_DEBUG_MSG("shrinking thread pool\n");
+				g_atomic_int_inc(&pool->exit);
+				n_working -= 1;
+				last_shrink = now;
+			}
 		}
 		else if (n_waiting < 2 &&
 			n_working < pool->max_workers) {
